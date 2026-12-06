@@ -5,7 +5,7 @@ Reads each Ente Auth install's key from the GNOME keyring, decrypts its local
 code database in memory, and shows live TOTP codes. Type to filter, Enter (or
 click) copies the code and closes. Nothing decrypted is ever written to disk.
 """
-import base64, ctypes, hashlib, hmac, json, os, sqlite3, struct, subprocess, sys, time
+import base64, ctypes, glob, hashlib, hmac, json, os, re, sqlite3, struct, subprocess, sys, time
 from urllib.parse import urlparse, parse_qs, unquote
 
 import gi
@@ -23,6 +23,8 @@ CLIPBOARD_CLEAR_SECONDS = 30
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "ente-quick")
 USAGE_FILE = os.path.join(STATE, "usage.json")
 STEAM_ALPHABET = "23456789BCDFGHJKMNPQRTVWXY"
+STALE_AFTER_HOURS = 72  # warn when Ente Auth hasn't pulled changes from the server for this long
+MIN_SECONDS_LEFT = 4    # closer to rollover than this, wait for the next code before copying
 
 
 # ---------------------------------------------------------------- decryption
@@ -106,12 +108,53 @@ def _parse(uri, label):
     }
 
 
+_LOG_TS = re.compile(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+
+
+def sync_status(app_id):
+    """(last successful server sync, last failed sync) from Ente Auth's own logs, as epoch seconds."""
+    base = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), app_id, "logs")
+    ok = fail = None
+    for f in glob.glob(os.path.join(base, "*.txt")):
+        try:
+            with open(f, errors="replace") as fh:
+                for line in fh:
+                    if "[AuthenticatorService]" not in line:
+                        continue
+                    hit = "remote fetch completed" in line, "Failed to sync with remote" in line
+                    if not any(hit):
+                        continue
+                    m = _LOG_TS.search(line)
+                    if not m:
+                        continue
+                    t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+                    if hit[0]:
+                        ok = max(ok or 0, t)
+                    else:
+                        fail = max(fail or 0, t)
+        except OSError:
+            pass
+    return ok, fail
+
+
+def _ago(t):
+    h = (time.time() - t) / 3600
+    return f"{int(h)}h ago" if h < 48 else f"{int(h // 24)} days ago"
+
+
 def load_codes():
     codes, problems = [], []
     for label, app_id in ACCOUNTS:
         dbs = _db_paths(app_id)
         if not dbs:
             continue
+        ok, fail = sync_status(app_id)
+        if ok is None:
+            problems.append(f"{label}: never synced with Ente server — codes may be outdated")
+        elif fail and fail > ok and time.time() - ok > 6 * 3600:
+            problems.append(f"{label}: Ente Auth can't reach its server (last sync {_ago(ok)}) — codes may be outdated")
+        elif time.time() - ok > STALE_AFTER_HOURS * 3600:
+            problems.append(f"{label}: last synced {_ago(ok)} — open Ente Auth to refresh")
         try:
             key = _auth_key(app_id)
         except Exception as e:  # keyring locked / unavailable
@@ -286,7 +329,16 @@ class Win(Adw.ApplicationWindow):
         self.add_controller(keys)
         self.search.set_key_capture_widget(self)
         self._select_first()
-        GLib.timeout_add(500, self._tick)
+        self._tick_src = GLib.timeout_add(500, self._tick)
+        self._wait_src = 0
+        self.connect("close-request", self._stop_timers)
+
+    def _stop_timers(self, *_):
+        for src in (self._tick_src, self._wait_src):
+            if src:
+                GLib.source_remove(src)
+        self._tick_src = self._wait_src = 0
+        return False
 
     def _filter(self, row):
         words = self.search.get_text().lower().split()
@@ -337,6 +389,21 @@ class Win(Adw.ApplicationWindow):
         if row is None or row.c["type"] == "hotp" or self.copied:
             return
         self.copied = True
+        left = row.c["period"] - time.time() % row.c["period"]
+        if left < MIN_SECONDS_LEFT:
+            # The code would likely expire before it's pasted and submitted; copy the next one.
+            self.search.set_text("")
+            self.search.set_placeholder_text("Code about to change — copying the next one…")
+            self._wait_src = GLib.timeout_add(int(left * 1000) + 150, self._copy_after_wait, row)
+            return
+        self._do_copy(row)
+
+    def _copy_after_wait(self, row):
+        self._wait_src = 0
+        self._do_copy(row)
+        return False
+
+    def _do_copy(self, row):
         # Copy from this (focused) window so clipboard managers can recognise and
         # skip it, then keep the process alive as the clipboard owner until it
         # is cleared. When we exit, the code leaves the clipboard with us.
